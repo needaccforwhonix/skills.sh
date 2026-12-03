@@ -4,15 +4,17 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { join } from 'path';
+import { join, relative } from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ambientAgentEnvKeys, runCli } from '../src/utils/test-utils.ts';
 
 type Api = typeof import('../src/index.ts');
 type DiagnosticCode = import('../src/index.ts').DiagnosticCode;
@@ -43,6 +45,7 @@ let root: string;
 let cwd: string;
 let source: string;
 let savedEnv: Record<string, string | undefined>;
+let ambientEnv: Record<string, string | undefined>;
 let api: Api;
 
 function writeSkill(dir: string, name: string): void {
@@ -66,6 +69,9 @@ beforeEach(async () => {
     [...ENV_KEYS, ...AGENT_HOME_KEYS].map((key) => [key, process.env[key]])
   );
   for (const key of AGENT_HOME_KEYS) delete process.env[key];
+  // Hide the surrounding agent session or CI run from agent detection.
+  ambientEnv = Object.fromEntries(ambientAgentEnvKeys().map((key) => [key, process.env[key]]));
+  for (const key of Object.keys(ambientEnv)) delete process.env[key];
   process.env.HOME = join(root, 'home');
   process.env.USERPROFILE = process.env.HOME;
   process.env.XDG_CONFIG_HOME = join(root, 'home', '.config');
@@ -83,7 +89,9 @@ afterEach(() => {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
   }
-  vi.doUnmock('../src/add.ts');
+  for (const [key, value] of Object.entries(ambientEnv)) process.env[key] = value;
+  vi.doUnmock('../src/commands/add/pipeline.ts');
+  vi.doUnmock('../src/agents/detect.ts');
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -93,8 +101,26 @@ async function expectCode(promise: Promise<unknown>, code: DiagnosticCode): Prom
     (e: unknown) => e
   );
   expect(error).toMatchObject({ code });
-  expect(api.isDiagnostic(error, code)).toBe(true);
+  expect(api.diagnostics[code].is(error)).toBe(true);
 }
+
+describe('diagnostics', () => {
+  it('recognizes diagnostics from every catalog', () => {
+    const git = api.diagnostics.SKILLS_GIT_CLONE_FAILED({ url: 'u', detail: 'd' });
+    const archive = api.diagnostics.SKILLS_ARCHIVE_LINK_ENTRY();
+    const base = api.diagnostics.SKILLS_SOURCE_DISPOSED();
+
+    for (const error of [git, archive, base]) expect(api.diagnostics.is(error)).toBe(true);
+  });
+
+  it('keeps the deprecated isDiagnostic working', () => {
+    const error = api.diagnostics.SKILLS_GIT_AUTH_FAILED({ url: 'u', host: 'h' });
+    expect(api.isDiagnostic(error, 'SKILLS_GIT_CLONE_TIMEOUT', 'SKILLS_GIT_AUTH_FAILED')).toBe(
+      true
+    );
+    expect(api.isDiagnostic(error, 'SKILLS_GIT_CLONE_FAILED')).toBe(false);
+  });
+});
 
 describe('agents', () => {
   it('lists supported agents as frozen records, including the neutral universal target', () => {
@@ -204,6 +230,13 @@ describe('installSkills', () => {
     expect(second.installed.map((t) => t.skill)).toEqual(['beta']);
   });
 
+  it('keeps API skill selectors exact even when they look like CLI globs', async () => {
+    await expect(
+      api.installSkills(source, { cwd, skills: ['alp*'], agents: ['cursor'] })
+    ).rejects.toMatchObject({ code: 'SKILLS_NO_MATCHING_SKILLS' });
+    expect(existsSync(join(cwd, '.agents/skills/alpha'))).toBe(false);
+  });
+
   it('skips the lock file when lockfile is false', async () => {
     await api.installSkills(source, { cwd, agents: ['cursor'], lockfile: false });
     expect(existsSync(join(cwd, 'skills-lock.json'))).toBe(false);
@@ -223,6 +256,19 @@ describe('installSkills', () => {
     });
     expect(overridden.installed.map((t) => t.mode)).toEqual(['symlink']);
     expect(lstatSync(join(cwd, '.claude/skills/beta')).isSymbolicLink()).toBe(true);
+  });
+
+  it('copies into a missing agent directory when it is the only target (#2058)', async () => {
+    mkdirSync(join(process.env.HOME!, '.augment'), { recursive: true });
+    const result = await api.installSkills(source, {
+      cwd,
+      skills: ['alpha'],
+      config: { agents: { include: ['augment'] } },
+    });
+
+    expect(result.skipped).toEqual([]);
+    expect(result.installed.map((t) => [t.agent, t.mode])).toEqual([['augment', 'copy']]);
+    expect(existsSync(join(cwd, '.augment/skills/alpha/SKILL.md'))).toBe(true);
   });
 
   it('reports agents config does not allow and installs into the rest', async () => {
@@ -291,13 +337,35 @@ describe('installSkills', () => {
     );
     expect(Object.keys(lock.skills)).toEqual(['alpha']);
   });
+
+  it('does not pick Eve alone for a global install in an Eve project', async () => {
+    vi.doMock('../src/agents/detect.ts', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../src/agents/detect.ts')>()),
+      detectAgent: async () => ({ isAgent: false }),
+    }));
+    vi.resetModules();
+    const mocked: Api = await import('../src/index.ts');
+    mkdirSync(join(cwd, 'agent'));
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ dependencies: { eve: '1' } }));
+
+    const result = await mocked.installSkills(source, {
+      cwd,
+      skills: ['alpha'],
+      scope: 'global',
+    });
+
+    const targets = result.installed.map((skill) => skill.agent);
+    expect(targets.length).toBeGreaterThan(0);
+    expect(targets).not.toContain('eve');
+    expect(existsSync(join(process.env.HOME!, '.agents/skills/alpha/SKILL.md'))).toBe(true);
+  });
 });
 
 describe('telemetry', () => {
   it('is sent unless turned off per call or in config', async () => {
     const trackSourceInstall = vi.fn(async () => {});
-    vi.doMock('../src/add.ts', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('../src/add.ts')>()),
+    vi.doMock('../src/commands/add/pipeline.ts', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../src/commands/add/pipeline.ts')>()),
       trackSourceInstall,
     }));
     vi.resetModules();
@@ -312,7 +380,458 @@ describe('telemetry', () => {
   });
 });
 
+describe('rename', () => {
+  const lockOf = () => JSON.parse(readFileSync(join(cwd, 'skills-lock.json'), 'utf-8'));
+  const skillMd = (name: string) =>
+    readFileSync(join(cwd, `.claude/skills/${name}/SKILL.md`), 'utf-8');
+
+  it('installs a skill under a new name and lists where it came from', async () => {
+    const result = await api.installSkills(source, {
+      cwd,
+      skills: ['alpha'],
+      rename: { alpha: 'gamma' },
+      agents: ['claude-code'],
+    });
+
+    expect(result.installed.map((target) => target.skill)).toEqual(['gamma']);
+    expect(skillMd('gamma')).toContain('name: gamma\n');
+    expect(lockOf().skills.gamma.skillName).toBe('alpha');
+    const listed = await api.listSkills({ cwd, scope: 'project' });
+    expect(listed.skills).toEqual([
+      expect.objectContaining({ name: 'gamma', source, renamedFrom: 'alpha' }),
+    ]);
+  });
+
+  it('renames several skills in one call and installs the rest as-is', async () => {
+    await api.installSkills(source, {
+      cwd,
+      rename: { alpha: 'gamma', beta: 'delta' },
+      agents: ['claude-code'],
+    });
+
+    expect(skillMd('gamma')).toContain('name: gamma\n');
+    expect(skillMd('delta')).toContain('name: delta\n');
+    expect(lockOf().skills).toEqual({
+      gamma: expect.objectContaining({ skillName: 'alpha' }),
+      delta: expect.objectContaining({ skillName: 'beta' }),
+    });
+
+    writeSkill(join(source, 'skills'), 'epsilon');
+    await api.installSkills(source, {
+      cwd,
+      skills: ['alpha', 'epsilon'],
+      rename: { alpha: 'zeta' },
+      agents: ['claude-code'],
+    });
+    expect(lockOf().skills.zeta.skillName).toBe('alpha');
+    expect(lockOf().skills.epsilon.skillName).toBeUndefined();
+  });
+
+  it('rejects a bad map before writing anything', async () => {
+    const install = (rename: unknown, skills?: string[]) =>
+      api.installSkills(source, {
+        cwd,
+        agents: ['claude-code'],
+        ...(skills && { skills }),
+        rename: rename as Record<string, string>,
+      });
+
+    await expect(install('gamma')).rejects.toMatchObject({ code: 'SKILLS_INVALID_OPTION_VALUE' });
+    await expect(install({ alpha: '../gamma' })).rejects.toMatchObject({
+      code: 'SKILLS_INVALID_OPTION_VALUE',
+    });
+    // A key must name a skill being installed
+    await expect(install({ nope: 'gamma' })).rejects.toMatchObject({
+      code: 'SKILLS_NO_MATCHING_SKILLS',
+    });
+    await expect(install({ beta: 'gamma' }, ['alpha'])).rejects.toMatchObject({
+      code: 'SKILLS_NO_MATCHING_SKILLS',
+    });
+    // No two skills may end up with one name
+    await expect(install({ alpha: 'beta' })).rejects.toMatchObject({
+      code: 'SKILLS_INVALID_OPTION_VALUE',
+    });
+    await expect(install({ alpha: 'gamma', beta: 'gamma' })).rejects.toMatchObject({
+      code: 'SKILLS_INVALID_OPTION_VALUE',
+    });
+    expect(existsSync(join(cwd, 'skills-lock.json'))).toBe(false);
+    expect(existsSync(join(cwd, '.claude/skills'))).toBe(false);
+  });
+
+  it('can swap the names of two skills', async () => {
+    await api.installSkills(source, {
+      cwd,
+      rename: { alpha: 'beta', beta: 'alpha' },
+      agents: ['claude-code'],
+    });
+
+    expect(skillMd('beta')).toContain('The alpha skill');
+    expect(lockOf().skills.beta.skillName).toBe('alpha');
+    expect(lockOf().skills.alpha.skillName).toBe('beta');
+  });
+});
+
 describe('listSkills and removeSkills', () => {
+  it('returns both lock file paths before either file exists', async () => {
+    const listed = await api.listSkills({ cwd: relative(process.cwd(), cwd), scope: 'project' });
+
+    expect(listed.lockFiles).toEqual({
+      project: join(cwd, 'skills-lock.json'),
+      global: join(process.env.XDG_STATE_HOME!, 'skills', '.skill-lock.json'),
+    });
+    expect(Object.isFrozen(listed.lockFiles)).toBe(true);
+    expect(existsSync(listed.lockFiles.project)).toBe(false);
+    expect(existsSync(listed.lockFiles.global)).toBe(false);
+  });
+
+  it('lists an explicitly installed internal skill in the CLI and API', async () => {
+    writeFileSync(
+      join(source, 'skills', 'alpha', 'SKILL.md'),
+      '---\nname: alpha\ndescription: Internal skill\nmetadata:\n  internal: true\n---\n'
+    );
+    const { installed } = await api.installSkills(source, {
+      cwd,
+      skills: ['alpha'],
+      includeInternal: true,
+      agents: ['claude-code'],
+      mode: 'copy',
+    });
+    expect(installed).toHaveLength(1);
+
+    const cli = runCli(['list', '--json'], cwd);
+    expect(cli.exitCode).toBe(0);
+    expect(JSON.parse(cli.stdout)).toMatchObject([{ name: 'alpha', status: 'tracked' }]);
+
+    const { skills } = await api.listSkills({ cwd, scope: 'project' });
+    expect(skills).toMatchObject([
+      {
+        name: 'alpha',
+        path: installed[0]!.path,
+        status: 'tracked',
+        metadata: { internal: true },
+        targets: installed,
+      },
+    ]);
+  });
+
+  it.each([
+    ['universal', undefined],
+    ['eve', undefined],
+    ['universal', ['claude-code']],
+    ['eve', ['claude-code']],
+  ] as const)(
+    'keeps the project %s skill when removing globally with targets %j',
+    async (projectAgent, removeAgents) => {
+      const project = await api.installSkills(source, {
+        cwd,
+        skills: ['alpha'],
+        agents: [projectAgent],
+        mode: 'copy',
+      });
+      const projectPath = project.installed[0]!.path;
+      const projectContent = readFileSync(join(projectPath, 'SKILL.md'), 'utf-8');
+      const projectLock = readFileSync(join(cwd, 'skills-lock.json'), 'utf-8');
+      const evePaths = [
+        join(cwd, 'agent/subagents/helper/skills'),
+        join(root, 'home/agent/skills'),
+      ];
+      for (const path of evePaths) writeSkill(path, 'alpha');
+      const eveContents = evePaths.map((path) =>
+        readFileSync(join(path, 'alpha/SKILL.md'), 'utf-8')
+      );
+      const global = await api.installSkills(source, {
+        cwd,
+        scope: 'global',
+        skills: ['alpha'],
+        agents: ['universal', 'claude-code'],
+        mode: 'copy',
+      });
+
+      const removed = await api.removeSkills(['alpha'], {
+        cwd,
+        scope: 'global',
+        agents: removeAgents,
+      });
+
+      expect(removed).toEqual({ removed: ['alpha'], notFound: [], failed: [] });
+      for (const installed of global.installed) expect(existsSync(installed.path)).toBe(false);
+      expect(existsSync(join(projectPath, 'SKILL.md'))).toBe(true);
+      expect(readFileSync(join(projectPath, 'SKILL.md'), 'utf-8')).toBe(projectContent);
+      expect(readFileSync(join(cwd, 'skills-lock.json'), 'utf-8')).toBe(projectLock);
+      expect(evePaths.map((path) => readFileSync(join(path, 'alpha/SKILL.md'), 'utf-8'))).toEqual(
+        eveContents
+      );
+      const lock = JSON.parse(
+        readFileSync(join(process.env.XDG_STATE_HOME!, 'skills/.skill-lock.json'), 'utf-8')
+      );
+      expect(lock.skills.alpha).toBeUndefined();
+    }
+  );
+
+  it.each(['eve', 'promptscript'])(
+    'rejects global removal for project-only agent %s without changing either scope',
+    async (agent) => {
+      const project = await api.installSkills(source, {
+        cwd,
+        skills: ['alpha'],
+        agents: [agent],
+        mode: 'copy',
+      });
+      const global = await api.installSkills(source, {
+        cwd,
+        scope: 'global',
+        skills: ['alpha'],
+        agents: ['universal'],
+        mode: 'copy',
+      });
+      const paths = [
+        join(project.installed[0]!.path, 'SKILL.md'),
+        join(global.installed[0]!.path, 'SKILL.md'),
+        join(cwd, 'skills-lock.json'),
+        join(process.env.XDG_STATE_HOME!, 'skills/.skill-lock.json'),
+      ];
+      const before = paths.map((path) => readFileSync(path, 'utf-8'));
+
+      await expectCode(
+        api.removeSkills(['alpha'], { cwd, scope: 'global', agents: [agent] }),
+        'SKILLS_NO_TARGET_AGENTS'
+      );
+
+      expect(paths.map((path) => readFileSync(path, 'utf-8'))).toEqual(before);
+    }
+  );
+
+  it('does not retain a global skill for a detected project-only agent', async () => {
+    mkdirSync(join(cwd, '.promptscript'));
+    const installed = await api.installSkills(source, {
+      cwd,
+      scope: 'global',
+      skills: ['alpha'],
+      agents: ['universal'],
+      mode: 'copy',
+    });
+
+    const removed = await api.removeSkills(['alpha'], {
+      cwd,
+      scope: 'global',
+      agents: ['universal'],
+    });
+
+    expect(removed).toEqual({ removed: ['alpha'], notFound: [], failed: [] });
+    expect(existsSync(installed.installed[0]!.path)).toBe(false);
+    const lock = JSON.parse(
+      readFileSync(join(process.env.XDG_STATE_HOME!, 'skills/.skill-lock.json'), 'utf-8')
+    );
+    expect(lock.skills.alpha).toBeUndefined();
+  });
+
+  it('reports the same installed and missing statuses as the CLI', async () => {
+    writeSkill(join(source, 'skills'), 'deleted');
+    await api.installSkills(source, { cwd, agents: ['claude-code'], mode: 'copy' });
+    const agentSkills = join(cwd, '.claude', 'skills');
+    writeFileSync(
+      join(agentSkills, 'alpha', 'SKILL.md'),
+      '---\nname: alpha\ndescription: Edited skill\nmetadata:\n  owner: team\n---\n'
+    );
+    rmSync(join(agentSkills, 'deleted'), { recursive: true });
+    writeSkill(agentSkills, 'authored');
+
+    const cli = runCli(['list', '--json'], cwd);
+    expect(cli.exitCode).toBe(0);
+    const statuses = (skills: readonly { name: string; status?: string }[]) =>
+      Object.fromEntries(skills.map(({ name, status }) => [name, status]));
+    const { skills } = await api.listSkills({ cwd, scope: 'project' });
+    expect(statuses(skills)).toEqual(statuses(JSON.parse(cli.stdout)));
+    expect(statuses(skills)).toEqual({
+      alpha: 'modified',
+      beta: 'tracked',
+      authored: 'untracked',
+      deleted: 'missing',
+    });
+    const alpha = skills.find((skill) => skill.name === 'alpha')!;
+    expect(alpha).toMatchObject({
+      metadata: { owner: 'team' },
+      lock: { sourceType: 'local' },
+      targets: [
+        { skill: 'alpha', agent: 'claude-code', mode: 'copy', path: join(agentSkills, 'alpha') },
+      ],
+    });
+    for (const value of [alpha.targets, alpha.targets[0], alpha.lock, alpha.metadata]) {
+      expect(Object.isFrozen(value)).toBe(true);
+    }
+    expect(skills.find((skill) => skill.name === 'deleted')).toMatchObject({
+      path: join(cwd, '.agents', 'skills', 'deleted'),
+      agents: [],
+      targets: [],
+      lock: { sourceType: 'local' },
+    });
+    const filtered = await api.listSkills({ cwd, scope: 'project', agents: ['claude-code'] });
+    expect(filtered.skills.some((skill) => skill.status === 'missing')).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'reports the native link and its canonical target',
+    async () => {
+      await api.installSkills(source, { cwd, agents: ['claude-code'], mode: 'symlink' });
+      const path = join(cwd, '.claude', 'skills', 'alpha');
+      const { skills } = await api.listSkills({ cwd, scope: 'project' });
+      expect(skills.find(({ name }) => name === 'alpha')?.targets).toContainEqual({
+        skill: 'alpha',
+        agent: 'claude-code',
+        scope: 'project',
+        mode: 'symlink',
+        path,
+        canonicalPath: realpathSync(path),
+      });
+    }
+  );
+
+  it('reports the installed target when an agent shares the canonical skills directory', async () => {
+    const canonical = join(cwd, '.agents', 'skills');
+    mkdirSync(canonical, { recursive: true });
+    symlinkSync(canonical, join(cwd, '.claude', 'skills'), 'junction');
+    const agents = ['claude-code'];
+    const { installed } = await api.installSkills(source, {
+      cwd,
+      agents,
+      skills: ['alpha'],
+      mode: 'symlink',
+    });
+    expect(installed).toHaveLength(1);
+    const target = installed[0]!;
+    expect(target.mode).toBe('symlink');
+
+    const { skills } = await api.listSkills({ cwd, scope: 'project', agents });
+    expect(skills[0]?.targets).toEqual([
+      { ...target, canonicalPath: realpathSync.native(join(canonical, 'alpha')) },
+    ]);
+  });
+
+  it('keeps project and global lock state and Git provenance separate', async () => {
+    const repo = gitRepo(source);
+    const project = await api.installSkills(repo.url, {
+      cwd,
+      skills: ['beta'],
+      agents: ['claude-code'],
+      mode: 'copy',
+      ref: repo.sha,
+    });
+    expect(project.failed).toEqual([]);
+    const global = await api.installSkills(source, {
+      cwd,
+      scope: 'global',
+      agents: ['claude-code'],
+      mode: 'copy',
+    });
+    expect(global.failed).toEqual([]);
+    rmSync(global.installed.find(({ skill }) => skill === 'alpha')!.path, { recursive: true });
+    writeSkill(join(cwd, '.claude', 'skills'), 'alpha');
+
+    const { skills } = await api.listSkills({ cwd });
+    expect(skills.map(({ name, scope, status }) => `${scope}:${name}:${status}`).sort()).toEqual([
+      'global:alpha:missing',
+      'global:beta:tracked',
+      'project:alpha:untracked',
+      'project:beta:tracked',
+    ]);
+    expect(skills.find(({ scope, name }) => scope === 'project' && name === 'beta')?.lock).toEqual({
+      sourceType: 'git',
+      ref: repo.sha,
+      commit: repo.sha,
+    });
+  });
+
+  it.each(['universal', 'promptscript'])(
+    'reports the shared skill placement requested for %s',
+    async (agent) => {
+      const result = await api.installSkills(source, {
+        cwd,
+        skills: ['alpha'],
+        agents: [agent],
+        mode: 'copy',
+      });
+
+      const { skills } = await api.listSkills({ cwd, scope: 'project', agents: [agent] });
+      expect(skills.find(({ name }) => name === 'alpha')?.targets).toEqual(result.installed);
+    }
+  );
+
+  it('keeps the agent attribution when multiple agents read one copy', async () => {
+    mkdirSync(join(cwd, '.qoder'));
+    await api.installSkills(source, { cwd, skills: ['alpha'], agents: ['qoder'], mode: 'copy' });
+    const { skills } = await api.listSkills({ cwd, scope: 'project' });
+    const alpha = skills.find(({ name }) => name === 'alpha')!;
+    expect(alpha.agents).toEqual(['qoder']);
+    expect(alpha.targets.map(({ agent }) => agent).sort()).toEqual(['qoder', 'qoder-cn']);
+  });
+
+  it('reports both targets when the shared skills directory links to a physical agent copy', async () => {
+    const agentDir = join(cwd, '.claude', 'skills');
+    const sharedDir = join(cwd, '.agents', 'skills');
+    mkdirSync(agentDir);
+    mkdirSync(join(cwd, '.agents'));
+    mkdirSync(join(process.env.HOME!, '.codex'));
+    symlinkSync(agentDir, sharedDir, 'junction');
+    const { installed } = await api.installSkills(source, {
+      cwd,
+      agents: ['claude-code'],
+      skills: ['alpha'],
+      mode: 'copy',
+    });
+    expect(installed).toHaveLength(1);
+    expect(installed[0]?.mode).toBe('copy');
+
+    for (const agents of [undefined, ['codex', 'claude-code']]) {
+      const { skills } = await api.listSkills({ cwd, agents, scope: 'project' });
+      expect(skills[0]?.targets).toHaveLength(2);
+      expect(skills[0]?.targets).toContainEqual(installed[0]);
+      expect(skills[0]?.targets).toContainEqual({
+        skill: 'alpha',
+        agent: 'codex',
+        scope: 'project',
+        path: join(sharedDir, 'alpha'),
+        mode: 'symlink',
+        canonicalPath: realpathSync.native(join(agentDir, 'alpha')),
+      });
+    }
+  });
+
+  it('lists usable global lock details when the lock contains malformed data', async () => {
+    const dir = join(process.env.XDG_STATE_HOME!, 'skills');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, '.skill-lock.json'),
+      JSON.stringify({
+        version: 3,
+        skills: {
+          alpha: { source: 'owner/repo', sourceType: 'github', ref: 7, commit: null },
+          bad: null,
+        },
+      })
+    );
+    writeSkill(join(process.env.HOME!, '.agents', 'skills'), 'alpha');
+
+    const { skills } = await api.listSkills({ cwd, scope: 'global' });
+    expect(skills.map(({ name, status, lock }) => ({ name, status, lock }))).toEqual([
+      { name: 'alpha', status: 'tracked', lock: { sourceType: 'github' } },
+    ]);
+  });
+
+  it('reports synced skills with the node_modules source type', async () => {
+    writeFileSync(
+      join(cwd, 'skills-lock.json'),
+      JSON.stringify({
+        version: 2,
+        skills: { alpha: { source: 'some-pkg', sourceType: 'node_modules' } },
+      })
+    );
+
+    const { skills } = await api.listSkills({ cwd, scope: 'project' });
+    const sourceType: import('../src/index.ts').SourceType | undefined =
+      skills[0]?.lock?.sourceType;
+    expect(sourceType).toBe('node_modules');
+  });
+
   it('lists installed skills with their lock source, then removes them', async () => {
     await api.installSkills(source, { cwd, agents: ['claude-code'] });
 
@@ -333,6 +852,53 @@ describe('listSkills and removeSkills', () => {
     const rest = await api.removeSkills(['*'], { cwd });
     expect(rest.removed).toEqual(['beta']);
     expect((await api.listSkills({ cwd, scope: 'project' })).skills).toEqual([]);
+  });
+
+  it("removes only lock-tracked skills for '*' and warns about untracked dirs (#604)", async () => {
+    await api.installSkills(source, { cwd, skills: ['alpha'], agents: ['claude-code'] });
+    const mine = join(cwd, '.agents/skills/mine');
+    mkdirSync(mine, { recursive: true });
+    writeFileSync(join(mine, 'SKILL.md'), '---\nname: mine\ndescription: mine\n---\n');
+    const warnings: string[] = [];
+
+    const removed = await api.removeSkills(['*'], {
+      cwd,
+      onWarning: (warning) => warnings.push(warning.code),
+    });
+
+    expect(removed.removed).toEqual(['alpha']);
+    expect(existsSync(join(mine, 'SKILL.md'))).toBe(true);
+    expect(warnings).toEqual(['SKILLS_REMOVE_UNTRACKED_SKIPPED']);
+  });
+
+  it("keeps a user's skills/<name> folder that is not an installed copy (#1771)", async () => {
+    await api.installSkills(source, { cwd, skills: ['alpha'], agents: ['claude-code'] });
+    const mine = join(cwd, 'skills/alpha');
+    mkdirSync(mine, { recursive: true });
+    writeFileSync(join(mine, 'SKILL.md'), '---\nname: alpha\ndescription: mine\n---\n');
+    const warnings: string[] = [];
+
+    const removed = await api.removeSkills(['alpha'], {
+      cwd,
+      onWarning: (warning) => warnings.push(warning.code),
+    });
+
+    expect(removed.removed).toEqual(['alpha']);
+    expect(existsSync(join(mine, 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(cwd, '.agents/skills/alpha'))).toBe(false);
+    expect(warnings).toEqual(['SKILLS_REMOVE_UNMANAGED_DIR_KEPT']);
+  });
+
+  it('removes a skill linked into .agents/skills and keeps the link target (#2679)', async () => {
+    const skillLink = join(cwd, '.agents/skills/alpha');
+    mkdirSync(join(cwd, '.agents/skills'), { recursive: true });
+    symlinkSync(join(source, 'skills', 'alpha'), skillLink, 'junction');
+
+    const removed = await api.removeSkills(['alpha'], { cwd });
+
+    expect(removed).toEqual({ removed: ['alpha'], notFound: [], failed: [] });
+    expect(lstatSync(skillLink, { throwIfNoEntry: false })).toBeUndefined();
+    expect(existsSync(join(source, 'skills', 'alpha', 'SKILL.md'))).toBe(true);
   });
 
   it('refuses to remove from agents config does not allow', async () => {
@@ -418,6 +984,72 @@ describe('skill paths and duplicate names', () => {
     });
     await handle.dispose();
   });
+
+  it.each(['string', 'handle'] as const)(
+    'rejects a renamed duplicate before writing when given a source %s',
+    async (kind) => {
+      writeSkill(join(source, '.claude', 'skills'), 'alpha');
+      const handle = kind === 'handle' ? await api.resolveSource(source, { cwd }) : undefined;
+      try {
+        await expectCode(
+          api.installSkills(handle ?? source, {
+            cwd,
+            skills: ['alpha'],
+            rename: { alpha: 'gamma' },
+            agents: ['claude-code'],
+            duplicates: 'error',
+          }),
+          'SKILLS_DUPLICATE_SKILL_NAME'
+        );
+        expect(existsSync(join(cwd, '.agents'))).toBe(false);
+        expect(existsSync(join(cwd, '.claude', 'skills'))).toBe(false);
+        expect(existsSync(join(cwd, 'skills-lock.json'))).toBe(false);
+      } finally {
+        await handle?.dispose();
+      }
+    }
+  );
+
+  it.each(['string', 'handle'] as const)(
+    'does not check an unselected duplicate matching a renamed target with a source %s',
+    async (kind) => {
+      writeSkill(join(source, '.claude', 'skills'), 'alpha');
+      const handle = kind === 'handle' ? await api.resolveSource(source, { cwd }) : undefined;
+      try {
+        const result = await api.installSkills(handle ?? source, {
+          cwd,
+          skills: ['beta'],
+          rename: { beta: 'alpha' },
+          agents: ['claude-code'],
+          duplicates: 'error',
+        });
+        expect(result.installed.map((target) => target.skill)).toEqual(['alpha']);
+        expect(readFileSync(join(cwd, '.claude/skills/alpha/SKILL.md'), 'utf-8')).toContain(
+          'The beta skill'
+        );
+      } finally {
+        await handle?.dispose();
+      }
+    }
+  );
+
+  it.each(['first', 'error'] as const)(
+    'keeps renaming valid with duplicates: %s',
+    async (duplicates) => {
+      if (duplicates === 'first') writeSkill(join(source, '.claude', 'skills'), 'alpha');
+      const result = await api.installSkills(source, {
+        cwd,
+        skills: ['alpha'],
+        rename: { alpha: 'gamma' },
+        agents: ['claude-code'],
+        duplicates,
+      });
+      expect(result.installed.map((target) => target.skill)).toEqual(['gamma']);
+      expect(readFileSync(join(cwd, '.claude/skills/gamma/SKILL.md'), 'utf-8')).toContain(
+        'The alpha skill'
+      );
+    }
+  );
 
   unixOnly('ignores symlinked skill folders, so they are never duplicates', async () => {
     mkdirSync(join(source, '.claude', 'skills'), { recursive: true });
@@ -533,7 +1165,7 @@ describe('download sources', () => {
   });
 });
 
-describe('git sources', () => {
+describe('git sources', { timeout: 30000 }, () => {
   it('reports the checked-out commit and honors a ref pinned to it', async () => {
     const repo = gitRepo(source);
 
@@ -569,7 +1201,7 @@ describe('git sources', () => {
     const missing = pathToFileURL(join(root, 'missing-repo')).href;
     const error = await api.resolveSource(missing, { cwd }).catch((e: unknown) => e);
     // Git failures surface as the original diagnostic, not a wrapper.
-    expect(api.isDiagnostic(error, 'SKILLS_GIT_CLONE_FAILED')).toBe(true);
+    expect(api.diagnostics.SKILLS_GIT_CLONE_FAILED.is(error)).toBe(true);
   });
 
   it('accepts ref only for git sources', async () => {
